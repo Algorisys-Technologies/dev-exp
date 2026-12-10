@@ -38,7 +38,7 @@ Don't build these unless the spec needs them and a developer agreed:
 - factories, builders, plugin systems, DI containers or service locators
 - config options, feature flags or extension points nobody asked for
 - a new service, queue, cache or event bus where a function call or a transaction would do
-- wrappers around our stack (pgx, Fiber, zen-ui) that just rename what it already does
+- wrappers around our stack (axum, sqlx, Fiber, pgx, zen-ui) that just rename what it already does
 
 Three similar lines are fine. Extract on the third real copy, not the first. A reader should be
 able to follow a request from the handler to the SQL without opening more than three files.
@@ -157,7 +157,7 @@ Push the steps together so `dev` never sees the red commit alone.
 No stubs, TODOs, placeholders, mocked-out production paths or "implement later". Half an
 implementation is worse than none because it looks like progress. Before saying done:
 
-    grep -rnE "TODO|FIXME|HACK|XXX|PLACEHOLDER|not implemented|panic\(\"todo" <changed files>
+    grep -rnE "TODO|FIXME|HACK|XXX|PLACEHOLDER|not implemented|panic\(\"todo|todo!|unimplemented!" <changed files>
 
 Any hit means you're not done. Finish it or flag it.
 
@@ -206,8 +206,8 @@ How:
    range, format, allowed values and size limits. Reject unknown fields. Cap every list, string,
    page size and upload.
 2. **Parse into a valid type, then trust the type.** Turn the raw request into a struct that can
-   only hold valid values (`NewEmail(s) (Email, error)`, an amount in minor units, a parsed
-   date). Code behind the boundary takes those types and doesn't re-check them. That keeps the
+   only hold valid values (`NewEmail(s) (Email, error)` in Go, `Email::try_from(s)` in Rust, an
+   amount in minor units, a parsed date). Code behind the boundary takes those types and doesn't re-check them. That keeps the
    defence in one place, so it stays simple.
 3. **Fail fast and loudly.** Reject bad input with a clear error that says which field and why.
    Don't guess, don't silently fix, don't fall back to a default the spec didn't name.
