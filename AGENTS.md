@@ -40,7 +40,7 @@ the job, stop and ask a developer (LOOPS VIII).
 
 | Concern | Use | Notes |
 |---|---|---|
-| Backend | **Go + Fiber** | Go and Fiber versions come from `go.mod`. Don't upgrade them, and don't mix Fiber v2 and v3 APIs; check `go.mod` before writing a handler. |
+| Backend | **Rust + axum** for new services. **Go + Fiber** for services already written in Go. | Toolchain and crate versions come from `rust-toolchain.toml`, `Cargo.toml` and `Cargo.lock`; Go and Fiber versions from `go.mod`. Don't upgrade them. Check the axum version before writing a route (0.8 writes path parameters as `/{id}`, 0.7 as `/:id`), and don't mix Fiber v2 and v3 APIs. Don't rewrite a Go service in Rust unless a developer decided to. |
 | Frontend | **SolidJS + TypeScript + zen-ui** (`@algorisys/zen-ui-solid`) | All UI is built from zen-ui components and tokens so every app looks and behaves alike. No other component library, no hand-rolled buttons, inputs, tables or dialogs, no hard-coded colours. If zen-ui lacks something, compose it from zen-ui parts and flag it for the zen-ui team. |
 | Diagrams | **YappyDraw** (yappydraw.com, npm `@algorisys/yappydraw`) | See section 4. |
 
@@ -50,16 +50,22 @@ are the defaults for new projects and the rules for each one when a project uses
 
 | Concern | Default | Rules when used |
 |---|---|---|
-| Database | **PostgreSQL** via `pgx/v5` | Parameterised queries only. Migrations in `migrations/`, forward-only. Another database (MongoDB, for example) keeps the intent: queries built from typed values, never concatenated strings, and forward-only migrations for schema and index changes. |
+| Database | **PostgreSQL** via `sqlx` (Rust) or `pgx/v5` (Go) | Parameterised queries only. Migrations in `migrations/`, forward-only. Another database (MongoDB, for example) keeps the intent: queries built from typed values, never concatenated strings, and forward-only migrations for schema and index changes. |
 | Cache | **Redis**, only when the spec calls for it | For read-heavy caching, rate limits and short-lived sessions. Never the source of truth: every cached value must be rebuildable from the database. Every key has a TTL and a documented prefix. |
 | Queue | **RabbitMQ**, only when the spec calls for it | For work that's slow, retried or crosses services. Durable queues, manual acks, a dead-letter queue per queue, idempotent consumers. Don't add a queue where a database transaction will do. |
 
 ### Backend conventions
 
-- Layout: `backend/` for Go, `frontend/` for SolidJS, `migrations/` for database migrations,
-  `docs/` for specs, ADRs and diagrams. File and folder names are lowercase with hyphens.
+These apply to every backend. Examples are in Go; the Rust versions, and the extra rules Rust
+needs, are under **Rust + axum** below.
+
+- Layout: `backend/` for the service (a Go module or a Cargo workspace), `frontend/` for SolidJS,
+  `migrations/` for database migrations, `docs/` for specs, ADRs and diagrams. File and folder
+  names are lowercase with hyphens, except Rust source files, which are `snake_case.rs` because
+  module names must be.
 - Layers: handler (HTTP, validation, auth check), then service (business rules), then
-  repository (database queries). Handlers never query the database. Services never touch `fiber.Ctx`. These three are the
+  repository (database queries). Handlers never query the database. Services never touch
+  `fiber.Ctx` or axum types (extractors, `Request`, `Response`, `StatusCode`). These three are the
   only layers. No extra "manager", "helper", "base" or "util" layers, and no interface unless it
   has two implementations or is the seam for a test fake (LOOPS III).
 - **Validate every input before use** (LOOPS XVIII):
@@ -92,6 +98,132 @@ are the defaults for new projects and the rules for each one when a project uses
   Go types (`type OrderStatus string`), and a `switch` on one has a `default` that returns an
   error (LOOPS XVIII). A named constant is not a config option: only move a value into env or
   config when the spec says it differs between environments (LOOPS III).
+
+### Rust + axum
+
+Rust removes whole classes of bugs, but only if the code doesn't opt back out of them with
+`unwrap()`, `as` casts, `let _ =` and `unsafe`. The lint block below turns each of those into a
+build failure. Every Rust repo carries it unchanged.
+
+**Lints.** In the workspace `Cargo.toml`, and `[lints] workspace = true` in every member crate.
+Copy [`clippy.toml`](clippy.toml) into the repo root next to it; it lets tests use `unwrap()`,
+indexing and `println!`, and nothing else.
+
+```toml
+[workspace.lints.rust]
+unsafe_code = "forbid"
+
+[workspace.lints.clippy]
+all = { level = "deny", priority = -1 }
+unwrap_used = "deny"                      # return the error with `?`
+expect_used = "deny"
+panic = "deny"
+todo = "deny"
+unimplemented = "deny"
+unreachable = "deny"
+indexing_slicing = "deny"                 # v[i] panics; use .get(i) and handle None
+string_slice = "deny"                     # &s[a..b] panics inside a UTF-8 character
+let_underscore_must_use = "deny"          # `let _ = save()` throws the error away
+cast_possible_truncation = "deny"         # `as` silently truncates, wraps or loses sign;
+cast_possible_wrap = "deny"               # use TryFrom and handle the error
+cast_sign_loss = "deny"
+cast_precision_loss = "deny"
+wildcard_enum_match_arm = "deny"          # `_ =>` hides a new variant from the compiler
+dbg_macro = "deny"
+print_stdout = "deny"                     # log with `tracing`
+print_stderr = "deny"
+mem_forget = "deny"
+exit = "deny"                             # return from main so destructors and shutdown run
+allow_attributes = "deny"                 # use #[expect], which fails once it's no longer needed
+allow_attributes_without_reason = "deny"
+
+[profile.release]
+overflow-checks = true                    # overflow panics (and becomes a 500) instead of wrapping
+```
+
+Turning one off for a line takes `#[expect(clippy::<lint>, reason = "<why this can't fail>")]` on
+the smallest item that needs it. Each one is a question for the reviewer: list it in the PR.
+Never relax a lint in `Cargo.toml` or `clippy.toml`, and never add `#![allow(...)]` to a crate.
+
+**Errors and panics**
+
+- Handlers return `Result<_, AppError>`. `AppError` is one `thiserror` enum per service with an
+  `IntoResponse` impl that maps each variant to a status, a stable `code` and a human `message`,
+  and logs the cause. Database and internal errors become a 500 with a generic message.
+- Add context with `.map_err(|e| AppError::Db { op: "load order", source: e })` or the project's
+  existing pattern. Don't return bare `?` from a repository when the caller can't tell which
+  query failed.
+- `anyhow` only in `main.rs` and one-off tools, never in a handler, service or repository.
+- `main` returns `Result`; a missing env var is an error from config loading, not an `expect`.
+- `tower_http::catch_panic::CatchPanicLayer` is on the router as the last line of defence, so a
+  panic that slips past the lints becomes a logged 500 instead of a dropped connection.
+
+**Input validation** (the general rules above apply; this is how in axum)
+
+- Request structs derive `Deserialize` with `#[serde(deny_unknown_fields)]`. Domain types
+  (`OrderId`, `Email`, `Money`) are built with `TryFrom<RequestStruct>` or a `parse` constructor
+  that returns `Result`, so a value of that type is valid by construction. Fields of domain types
+  are private.
+- axum's built-in `Json`, `Path` and `Query` rejections reply in plain text. Wrap them (a custom
+  extractor or `axum_extra::extract::WithRejection`) so every 400/422 has the same JSON shape
+  as other errors and names the field.
+- Body size: `DefaultBodyLimit::max(...)` on the router, set from a named constant; raise it
+  only on the routes that need more.
+
+**Types**
+
+- Statuses and roles are enums with `serde` renames, not strings. Parse unknown strings with
+  `FromStr` or `TryFrom` that returns an error. Match on our own enums without a `_` arm, so a
+  new variant breaks the build everywhere it matters. To pick one variant out of another
+  crate's enum (`sqlx::Error::RowNotFound`, `io::ErrorKind::NotFound`), use `if let` or
+  `matches!`, which the lint allows.
+- Money is `i64` minor units in a newtype, or `rust_decimal::Decimal`. Never `f32` or `f64`.
+  Arithmetic on money uses `checked_add`, `checked_mul` and friends and returns an error on
+  overflow.
+- Numeric conversions use `TryFrom`/`try_into()`, never `as`.
+- Structs that hold secrets or personal data don't derive `Debug`; implement it by hand with the
+  field redacted, so `tracing` and error messages can't leak it.
+
+**Async**
+
+- Never block the runtime: no `std::fs`, `std::thread::sleep`, blocking HTTP clients or heavy
+  CPU work in async code. Use `tokio::fs`, `tokio::time::sleep`, or
+  `tokio::task::spawn_blocking`.
+- Never hold a `std::sync::Mutex` guard across `.await` (`clippy::await_holding_lock` catches
+  it). Prefer passing data over sharing it; when it must be shared, keep the lock scope tiny.
+- Every `tokio::spawn` has an owner: keep the `JoinHandle` (or use a `JoinSet`) and log its
+  error. No fire-and-forget tasks in request paths; slow or retried work goes through the queue
+  if the project has one.
+- A handler's future is dropped when the client disconnects or a timeout fires, so it can stop
+  at any `.await`. Writes that must happen together go in one `sqlx` transaction (rolled back on
+  drop), never as separate statements.
+
+**Timeouts and shutdown** (Rust has no `context.Context`; these replace it)
+
+- `tower_http::timeout::TimeoutLayer` on the router, with a named constant.
+- The `sqlx` pool sets `acquire_timeout`, and connections set Postgres `statement_timeout`.
+- One shared `reqwest::Client` built with `.timeout()` and `.connect_timeout()`, held in
+  `AppState`. Never `reqwest::get`.
+- `axum::serve(...).with_graceful_shutdown(...)` waits for SIGTERM and Ctrl-C.
+
+**Database**
+
+- `sqlx::query!` / `query_as!` (checked against the schema at compile time, with `.sqlx/`
+  committed for offline builds) or `sqlx::query` with `.bind()`. Never `format!` a value into
+  SQL. Dynamic filters use `QueryBuilder::push_bind`.
+- Migrations live in `migrations/` and run with `sqlx migrate`, or the project's existing tool.
+
+**State and structure**
+
+- Shared state is `State<AppState>`, built in `main` and passed in. No `static mut`, and no
+  `static` holding a `Mutex`, `RwLock` or `OnceLock` of mutable data.
+- Logging is `tracing` with fields. Use `#[instrument(skip_all, fields(order_id = %id))]` and name
+  the fields you log, so arguments holding personal data aren't recorded by default.
+- No trait unless it has two implementations or is the seam for a test fake, no `dyn Trait` or
+  generic parameter where a concrete type works, and no `macro_rules!` in application code
+  (LOOPS III).
+- Keep crates few. A new crate, or a new feature flag on an existing one, needs a developer's
+  approval (LOOPS VIII). `Cargo.lock` is committed.
 
 ### Frontend conventions
 
@@ -240,11 +372,17 @@ find, or list each finding you didn't fix in the PR with a reason.
 ## 6. Definition of done: the gates
 
 Nothing is done until every command below passes **and you have shown the output**. Never skip,
-disable, `t.Skip()`, `.skip`, or delete a failing test or lint rule to get a gate green. If a gate
+disable, `t.Skip()`, `.skip`, `#[ignore]`, or delete a failing test or lint rule to get a gate green. If a gate
 fails and you can't fix it, stop and report it verbatim.
 
 ```bash
-# Backend
+# Backend, Rust (run in backend/)
+cargo fmt --all --check
+cargo clippy --workspace --all-targets --all-features --locked -- -D warnings
+cargo test --workspace --all-features --locked
+cargo deny check             # if deny.toml exists
+
+# Backend, Go
 gofmt -l backend/            # must print nothing
 go vet ./...
 golangci-lint run            # if .golangci.yml exists
@@ -259,7 +397,7 @@ npm test
 npm run build
 
 # Leftovers
-grep -rnE "TODO|FIXME|HACK|XXX|PLACEHOLDER|not implemented" <changed files>   # must be empty
+grep -rnE "TODO|FIXME|HACK|XXX|PLACEHOLDER|not implemented|todo!|unimplemented!|dbg!" <changed files>   # must be empty
 ```
 
 Plus:
@@ -288,6 +426,8 @@ before you:
 - add a dependency, a new service, a queue, a cache or an external integration
 - change a public API or an event/message format other systems consume
 - change CI, deployment, infrastructure, Dockerfiles or environment config
+- write `unsafe` Rust, or add an `#[expect]` for a denied lint outside tests (list each one in
+  the PR with its reason)
 - delete data, force-push, rewrite history or touch any shared environment
 
 Never, for anyone:
