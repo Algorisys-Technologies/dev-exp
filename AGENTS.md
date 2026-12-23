@@ -107,6 +107,16 @@ extra rules each language needs, are under **Go + Fiber** and **Rust + axum** be
 Go makes it easy to drop an error on the floor and carry on with a zero value. Most rules here
 stop that.
 
+**Lints.** Copy [`.golangci.yml`](.golangci.yml) into the Go module root, next to `go.mod`, and
+run it with golangci-lint v2. It turns most of the rules below into lint failures: ignored errors
+(`_ =` included), `%v` instead of `%w`, `==` on errors, `fmt.Println`, `panic`, `log.Fatal`,
+`os.Exit` and `context.Background()` outside `main`, `http.Get` and `http.DefaultClient`, calls
+without a context, unclosed bodies and rows, package-level state, `init()`, and a `switch` on our
+own enum that neither covers it nor has a `default`. Turning a linter off for a line takes
+`//nolint:<linter> // <why this can't fail>` on that line; `nolintlint` rejects a bare
+`//nolint`. Each one is a question for the reviewer: list it in the PR. Never relax a linter in
+`.golangci.yml`.
+
 **Errors**
 
 - Check every error. No `_ =` on a call that returns one, and no call whose error is silently
@@ -447,7 +457,7 @@ cargo deny check             # if deny.toml exists
 # Backend, Go
 gofmt -l backend/            # must print nothing
 go vet ./...
-golangci-lint run            # if .golangci.yml exists
+golangci-lint run            # v2, with .golangci.yml from this repo; also checks gofmt and goimports
 go test -race ./...
 
 # Migrations (if the project has them): must apply cleanly to an empty database
@@ -492,6 +502,7 @@ before you:
 - change CI, deployment, infrastructure, Dockerfiles or environment config
 - write `unsafe` Rust, or add an `#[expect]` for a denied lint outside tests (list each one in
   the PR with its reason). `unwrap_used` and `expect_used` take no `#[expect]`, in tests either
+- add a `//nolint` in Go outside tests (list each one in the PR with its reason)
 - delete data, force-push, rewrite history or touch any shared environment
 
 Never, for anyone:
