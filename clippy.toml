@@ -1,8 +1,6 @@
 # Rust repos: copy into the root of the Cargo workspace. See "Rust + axum" in AGENTS.md.
-# Tests may unwrap, index and print; production code may not.
-allow-unwrap-in-tests = true
-allow-expect-in-tests = true
-allow-panic-in-tests = true
+# Tests may index and print. Nothing may unwrap(), expect() or panic!(), tests included:
+# tests return Result and use `?` (assert! and assert_eq! are fine).
 allow-indexing-slicing-in-tests = true
 allow-dbg-in-tests = true
 allow-print-in-tests = true
