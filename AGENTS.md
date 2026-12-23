@@ -40,7 +40,7 @@ the job, stop and ask a developer (LOOPS VIII).
 
 | Concern | Use | Notes |
 |---|---|---|
-| Backend | **Rust + axum** for new services. **Go + Fiber** for services already written in Go. | Toolchain and crate versions come from `rust-toolchain.toml`, `Cargo.toml` and `Cargo.lock`; Go and Fiber versions from `go.mod`. Don't upgrade them. Check the axum version before writing a route (0.8 writes path parameters as `/{id}`, 0.7 as `/:id`), and don't mix Fiber v2 and v3 APIs. Don't rewrite a Go service in Rust unless a developer decided to. |
+| Backend | **Rust + axum** or **Go + Fiber** | A developer picks one when a service is created and names it in **This project**. Both are first-class; nothing else is. A service stays in the language it was written in: don't rewrite it in the other one unless a developer decided to. Toolchain and crate versions come from `rust-toolchain.toml`, `Cargo.toml` and `Cargo.lock`; Go and Fiber versions from `go.mod`. Don't upgrade them. Check the axum version before writing a route (0.8 writes path parameters as `/{id}`, 0.7 as `/:id`), and don't mix Fiber v2 and v3 APIs. |
 | Frontend | **SolidJS + TypeScript + zen-ui** (`@algorisys/zen-ui-solid`) | All UI is built from zen-ui components and tokens so every app looks and behaves alike. No other component library, no hand-rolled buttons, inputs, tables or dialogs, no hard-coded colours. If zen-ui lacks something, compose it from zen-ui parts and flag it for the zen-ui team. |
 | Diagrams | **YappyDraw** (yappydraw.com, npm `@algorisys/yappydraw`) | See section 4. |
 
@@ -56,8 +56,8 @@ are the defaults for new projects and the rules for each one when a project uses
 
 ### Backend conventions
 
-These apply to every backend. Examples are in Go; the Rust versions, and the extra rules Rust
-needs, are under **Rust + axum** below.
+These apply to every backend, in either language. How to do each one in Go and in Rust, and the
+extra rules each language needs, are under **Go + Fiber** and **Rust + axum** below.
 
 - Layout: `backend/` for the service (a Go module or a Cargo workspace), `frontend/` for SolidJS,
   `migrations/` for database migrations, `docs/` for specs, ADRs and diagrams. File and folder
@@ -70,34 +70,86 @@ needs, are under **Rust + axum** below.
   has two implementations or is the seam for a test fake (LOOPS III).
 - **Validate every input before use** (LOOPS XVIII):
   - Request bodies are decoded into a request struct with unknown fields rejected, then checked
-    by a `Validate() error` method on that struct before anything else happens. Path and query
-    parameters are parsed and range-checked the same way. Use the project's existing validator if
-    it has one; don't add a validation library without approval.
+    by that struct's validation (`Validate() error` in Go, `TryFrom` into a domain type in Rust)
+    before anything else happens. Path and query parameters are parsed and range-checked the same
+    way. Use the project's existing validator if it has one; don't add a validation library
+    without approval.
   - The handler converts the validated request into domain types (`OrderID`, `Email`,
     `Money`) and passes only those to the service. Services don't re-validate.
   - Queue messages, cache values and external API responses are decoded and validated the
     same way before use. An invalid message goes to the dead-letter queue with the reason logged.
   - Body size, page size, string lengths and upload sizes all have explicit limits.
   - Validation failures return `400` or `422` with the field name and a human reason.
-- Every request has a `context.Context` with a deadline, passed all the way down to every
-  database, cache and queue call. Every outbound HTTP call has a timeout.
-- Errors: wrap with `fmt.Errorf("doing x: %w", err)`. Return JSON errors with a stable `code`
-  and a human `message`; never return stack traces or raw database errors to clients.
-- Logging: `log/slog` with key/value fields. No `fmt.Println`. No personal data or secrets in
-  logs.
+- Every request has a deadline that reaches every database, cache and queue call. Every outbound
+  HTTP call has a timeout.
+- Every error is handled or returned with context saying what failed. Return JSON errors with a
+  stable `code` and a human `message`; never return stack traces or raw database errors to
+  clients.
+- Logging is structured, with key/value fields: `log/slog` in Go, `tracing` in Rust. No
+  `fmt.Println` or `println!`. No personal data or secrets in logs.
 - Config from environment variables only, loaded and validated at startup; fail fast if one is
   missing. Secrets never in code, `.env` files in git, test fixtures or logs.
 - Every service exposes `GET /healthz` (process up) and `GET /readyz` (dependencies reachable),
   and shuts down gracefully on SIGTERM.
-- Money: integer minor units or `shopspring/decimal`. Never `float64`.
+- Money: integer minor units, or a decimal type (`shopspring/decimal` in Go, `rust_decimal` in
+  Rust). Never a float.
 - List endpoints are paginated with a server-side maximum page size.
-- No `panic` in request paths. No global mutable state.
+- No panics in request paths. No global mutable state.
 - No magic values. A literal that means something (a status, role, error code, limit, timeout,
   cache key prefix, queue name or routing key) is defined once as a named constant or typed
   enum, next to the code that owns it, and used by name everywhere else. Statuses and roles are
-  Go types (`type OrderStatus string`), and a `switch` on one has a `default` that returns an
-  error (LOOPS XVIII). A named constant is not a config option: only move a value into env or
-  config when the spec says it differs between environments (LOOPS III).
+  types (`type OrderStatus string` in Go, an enum in Rust), and code that branches on one handles
+  an unknown value as an error (LOOPS XVIII). A named constant is not a config option: only move
+  a value into env or config when the spec says it differs between environments (LOOPS III).
+
+### Go + Fiber
+
+Go makes it easy to drop an error on the floor and carry on with a zero value. Most rules here
+stop that.
+
+**Errors**
+
+- Check every error. No `_ =` on a call that returns one, and no call whose error is silently
+  discarded (`defer f.Close()` on a file you wrote to included: check the `Close` error).
+- Wrap with `fmt.Errorf("load order: %w", err)`. Compare with `errors.Is` and `errors.As`, never
+  by matching the message.
+- `Must` functions (`regexp.MustCompile`, `template.Must`) are Go's `unwrap()`. Use them only for
+  package-level values built from constants, never on input or in a request path.
+- Handlers return `error` to one Fiber `ErrorHandler`, which maps each domain error to a status, a
+  stable `code` and a human `message`, and logs the cause.
+
+**Input validation**
+
+- Fiber's body binding doesn't reject unknown fields. Decode JSON bodies with `encoding/json`'s
+  `Decoder` and `DisallowUnknownFields()`, or the project's existing wrapper, then call
+  `Validate()`.
+- Domain types (`OrderID`, `Email`) have unexported fields and a `NewX(...) (X, error)`
+  constructor, so a value of that type is valid by construction.
+- A `switch` on a status or role has a `default` that returns an error.
+
+**Context, timeouts and goroutines**
+
+- Take the request's context (`c.UserContext()` in Fiber v2, `c.Context()` in v3), add a deadline
+  with `context.WithTimeout`, and pass it as the first argument to every service, repository and
+  outbound call. No `context.Background()` or `context.TODO()` in a request path.
+- One shared `http.Client` with `Timeout` set, built in `main`. Never `http.Get` or
+  `http.DefaultClient`.
+- The `pgxpool` config sets connection timeouts and Postgres `statement_timeout` (in
+  `ConnConfig.RuntimeParams`), and queries use `$1` placeholders. Close `rows` and check
+  `rows.Err()`.
+- Every goroutine has an owner that waits for it and sees its error (`sync.WaitGroup`, or
+  `errgroup` if the project already uses it), and stops when its context is cancelled. No
+  fire-and-forget goroutines in request paths.
+- On SIGTERM, `app.ShutdownWithContext` with a named timeout.
+
+**State and structure**
+
+- Dependencies are struct fields set in `main`, not package-level variables. No `init()` that does
+  I/O or reads config.
+- Interfaces are small and declared where they're used, not next to the implementation, and only
+  under the rule above (two implementations or a test seam).
+- Run tests with `-race`. Tests are table-driven where cases differ only by input, and use
+  `t.Run` with the rule ID in the name.
 
 ### Rust + axum
 
@@ -106,8 +158,15 @@ Rust removes whole classes of bugs, but only if the code doesn't opt back out of
 build failure. Every Rust repo carries it unchanged.
 
 **Lints.** In the workspace `Cargo.toml`, and `[lints] workspace = true` in every member crate.
-Copy [`clippy.toml`](clippy.toml) into the repo root next to it; it lets tests use `unwrap()`,
-indexing and `println!`, and nothing else.
+Copy [`clippy.toml`](clippy.toml) into the repo root next to it; it lets tests index and print,
+and nothing else.
+
+**No `unwrap()` or `expect()` anywhere**, tests included. Production code returns the error with
+`?`, or turns a `None` into one with `ok_or`. Tests return `Result<(), Box<dyn std::error::Error>>`
+and do the same: `let x = maybe.ok_or("x should be set")?;`. `assert!` and `assert_eq!` are fine.
+There is no `#[expect]` exception for these two lints. They are `deny` rather than `forbid` only
+because `#[tokio::test]` expands to an `allow` that `forbid` rejects; the leftovers grep in
+section 6 catches an `#[expect]` for them.
 
 ```toml
 [workspace.lints.rust]
@@ -115,7 +174,7 @@ unsafe_code = "forbid"
 
 [workspace.lints.clippy]
 all = { level = "deny", priority = -1 }
-unwrap_used = "deny"                      # return the error with `?`
+unwrap_used = "deny"                      # everywhere, tests too; return the error with `?`
 expect_used = "deny"
 panic = "deny"
 todo = "deny"
@@ -141,8 +200,9 @@ allow_attributes_without_reason = "deny"
 overflow-checks = true                    # overflow panics (and becomes a 500) instead of wrapping
 ```
 
-Turning one off for a line takes `#[expect(clippy::<lint>, reason = "<why this can't fail>")]` on
-the smallest item that needs it. Each one is a question for the reviewer: list it in the PR.
+Turning any other lint off for a line takes
+`#[expect(clippy::<lint>, reason = "<why this can't fail>")]` on the smallest item that needs it.
+Each one is a question for the reviewer: list it in the PR.
 Never relax a lint in `Cargo.toml` or `clippy.toml`, and never add `#![allow(...)]` to a crate.
 
 **Errors and panics**
@@ -364,6 +424,8 @@ find, or list each finding you didn't fix in the PR with a reason.
 | calls an external API, a cache, a queue or a webhook | `/resilience` |
 | is a new feature touching auth, personal data, money or a public API (at spec stage) | `/threat-model <feature>` |
 | touches regulated data (cards, KYC, financial records) | `/regtech` |
+| touches Rust code | `/rust-idioms` |
+| touches Go code | `/go-idioms` |
 | changes UI | `/ui-craft` |
 | is a release | `/sec-sweep` (runs the security skills together and produces one report) |
 
@@ -398,6 +460,8 @@ npm run build
 
 # Leftovers
 grep -rnE "TODO|FIXME|HACK|XXX|PLACEHOLDER|not implemented|todo!|unimplemented!|dbg!" <changed files>   # must be empty
+grep -rnE "clippy::(unwrap_used|expect_used)|allow-(unwrap|expect)-in-tests|(unwrap|expect)_used *= *\"(allow|warn)\"" \
+  <changed .rs files, Cargo.toml, clippy.toml>                                                  # must be empty
 ```
 
 Plus:
@@ -427,7 +491,7 @@ before you:
 - change a public API or an event/message format other systems consume
 - change CI, deployment, infrastructure, Dockerfiles or environment config
 - write `unsafe` Rust, or add an `#[expect]` for a denied lint outside tests (list each one in
-  the PR with its reason)
+  the PR with its reason). `unwrap_used` and `expect_used` take no `#[expect]`, in tests either
 - delete data, force-push, rewrite history or touch any shared environment
 
 Never, for anyone:
@@ -480,6 +544,7 @@ For BI and analytics colleagues building reports, dashboards and data features:
 
 - **What it is:** <one paragraph>
 - **Owner / developer reviewers:** <names>
+- **Backend:** <Rust + axum | Go + Fiber> (per service, if there are several)
 - **Run locally:** <commands, e.g. `docker compose up -d && make dev`>
 - **Reset and migrate DB:** <commands>
 - **Merge exception (added 2026-11-26):** Rajesh Pillai (`rajeshpillai`) is the only developer.
